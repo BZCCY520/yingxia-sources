@@ -1,0 +1,13 @@
+{
+  "sites": [
+    {
+      "key": "thdh",
+      "name": "探花视频",
+      "type": 3,
+      "api": "./thdh.js",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 0
+    }
+  ]
+}
