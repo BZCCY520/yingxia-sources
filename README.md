@@ -4,13 +4,17 @@
 
 ## 订阅地址
 
-```
-https://raw.githubusercontent.com/BZCCY520/yingxia-sources/main/tvbox.json
-```
+任选一条，三条实测都可用：
 
-映匣 → 设置 → 订阅 → 添加地址，粘贴上面这一行。添加后拉一次订阅，来源列表里会出现「探花视频」。
+| 方式 | 地址 | 说明 |
+| :--- | :--- | :--- |
+| **jsDelivr（推荐）** | `https://cdn.jsdelivr.net/gh/BZCCY520/yingxia-sources@main/tvbox.json` | 国内通常可直连，带 CDN 缓存 |
+| GitHub raw | `https://raw.githubusercontent.com/BZCCY520/yingxia-sources/main/tvbox.json` | 官方源，部分网络需代理 |
+| GitHub 页面 | `https://github.com/BZCCY520/yingxia-sources/raw/main/tvbox.json` | 302 跳到 raw，同第一条 |
 
-> 打不开 `raw.githubusercontent.com` 的话，把域名换成加速镜像即可（例如把 `raw.githubusercontent.com` 换成你自己的反代域名），路径部分保持不变。
+操作：映匣 → 设置 → 订阅 → 添加地址 → 粘贴 → 拉取。来源列表里会出现「探花视频」。
+
+> 三条都打不开时，把域名换成任意 GitHub 反代/加速域名，路径部分保持不变即可。
 
 ## 仓库结构
 
@@ -20,7 +24,7 @@ thdh.js           插件：探花视频（kigr.thdh.cc，苹果CMS V10）
 docs/thdh.md      该插件的完整说明：原理、能力矩阵、验证结果、已知限制
 ```
 
-`api` 用的是相对路径 `./thdh.js`，会按订阅地址所在目录解析。所以直接订阅 `tvbox.json` 就能拿到插件，不需要额外配置；fork 到自己的仓库也不用改任何内容。
+`api` 用相对路径 `./thdh.js`，按订阅地址所在目录解析。所以订阅 `tvbox.json` 就能拿到插件，不用额外配置；fork 到自己的仓库也不用改任何内容。
 
 ## 包含的来源
 
@@ -33,18 +37,34 @@ docs/thdh.md      该插件的完整说明：原理、能力矩阵、验证结�
 
 ## 自测结果
 
-用官方 `yingxia` CLI 0.2.0 跑过完整链路（home → category → detail → play → 真实媒体字节）：
+用官方 `yingxia` CLI 0.2.0 跑完整链路（home → category → detail → play → 真实媒体字节）。
+
+**远程订阅**（直接订阅本仓库地址，验证相对路径解析）：
 
 ```
-yingxia lint tvbox.json                      ✓ 1 sources, no problems
-yingxia check  tvbox.json                    PASS  7.8s · HLS playlist  1/1
-yingxia check  tvbox.json --device iphone    PASS  6.3s · HLS playlist  1/1
-yingxia check  tvbox.json --device tv        PASS  5.6s · HLS playlist  1/1
+yingxia sites  https://raw.githubusercontent.com/.../tvbox.json
+  1 sources · thdh · javascript mac iphone tv · 探花视频
+
+yingxia check  https://raw.githubusercontent.com/.../tvbox.json
+PASS 探花视频  7.8s · HLS playlist   1/1 passed
+
+yingxia check  ... --device iphone
+PASS 探花视频  6.7s · HLS playlist   1/1 passed
+
+yingxia check  ... --device tv
+PASS 探花视频  6.1s · HLS playlist   1/1 passed
+
+yingxia check  https://cdn.jsdelivr.net/gh/BZCCY520/yingxia-sources@main/tvbox.json
+PASS 探花视频  8.1s · HLS playlist   1/1 passed
 ```
+
+**本地**：`yingxia lint tvbox.json` → `✓ 1 sources, no problems`。
+
+三个运行面（Mac 的 Node 26、iPhone/iPad 的 QuickJS、Apple TV 的 QuickJS）全部通过。
 
 ## 更新
 
-插件有新版本时直接提交到 `main`，映匣重新拉取订阅即可生效。相对路径不变，订阅地址永远不用改。
+插件有新版本直接提交到 `main`，映匣重新拉订阅即生效，订阅地址永远不用改。走 jsDelivr 时它有几分钟缓存，改完想立刻生效可在地址后加 `?v=2` 之类的一次性参数，或临时改用 raw 地址。
 
 ## 许可
 
