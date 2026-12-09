@@ -5,26 +5,36 @@
 //   分类表     GET /api/v2/home/public/video/cate/list   → 18 个分类
 //   详情       GET /api/v2/home/public/video/long/detail?id=
 //   搜索       GET /api/v2/home/public/video/search?keyword=&type=1
-//   CDN 线路   GET /api/v2/home/public/cdn/index         → {videoUrl, bucket, isDefault}
+//   CDN 线路   GET /api/v2/home/public/cdn/index         → {videoUrl, picUrl, bucket, isDefault}
 //
 // 接口响应都是信封：{code, message, data, key}
-//   data = base64url( XOR( 明文 JSON 的 UTF-8 字节, key 的 UTF-8 字节 循环 ) )
+//   data = base64url( XOR( 明文 JSON 的 UTF-8 字节, key 的 UTF-8 字节循环 ) )
 //
-// 播放：列表/搜索条目里带 href，形如 /m3u8_video/go/20261209/50875/play.m3u8。
-// 拼上「默认线路的 videoUrl + / + bucket」就是真实 m3u8，CDN 不鉴权：
-//   https://<videoUrl>/<bucket>/m3u8_video/go/20261209/50875/play.m3u8
+// 封面：上游 thumb 是 *.jpg.enc，AES-256-CBC 加密：
+//   key = 前端 bundle 内固定 32 字节串，密文前 16 字节是 IV，其余是密文。
+//   插件下载后解成 data:image/jpeg;base64 直接交给映匣显示。
 //
-// 已知限制（实测）：
-//   · 分片是 AES-128，清单里写的是 URI="${key}" 占位符，真实密钥只能由站方播放器
-//     在登录态下从 /api/v2/home/user/... 取到；匿名访问能拿到清单，但分片解不开。
-//   · 封面是 *.jpg.enc 加密图，匿名取到的是密文，故不返回 vod_pic。
-//   · /api/v2/home/public/video/list 对匿名恒返回空；分类用首页分区代替（每区 10 条）。
-//   · long/detail 不带 href，href 只在列表/搜索条目里，因此按 id 缓存一份映射。
+// 缓存：home / cdn / channel / token / play / 封面 全部写 local('vv', ...)，带 TTL。
+//   冷启动一次拉全部分区（约 160 KB），之后命中缓存，列表与封面秒开。
+//
+// 播放：列表条目 href → 默认线路拼出未签名 m3u8；登录后 play/url 给签名清单。
+//   签名地址在部分出口被拒时自动回退未签名直链。
 
 const HOST = 'https://o4wkawb.com';
 const UA =
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const HEADERS = { 'User-Agent': UA, Referer: HOST + '/video', Accept: 'application/json' };
+
+// 前端 chunk-BSlJWDa5.js 里的封面 AES-256-CBC 密钥（32 字节）
+const IMG_KEY = 'H0Z%7n#k$H8*M7xSE^N@8xXZPG*RZ&wY';
+
+// 缓存有效期（毫秒）
+const HOME_TTL = 15 * 60 * 1000;       // 首页分区：15 分钟
+const CDN_TTL = 6 * 60 * 60 * 1000;    // CDN 线路：6 小时
+const CHANNEL_TTL = 12 * 60 * 60 * 1000; // 渠道编码：12 小时
+const TOKEN_TTL = 25 * 60 * 1000;      // 游客 token：25 分钟
+const PLAY_TTL = 4 * 60 * 1000;        // 播放签名地址的短缓存
+const PIC_TTL = 7 * 24 * 60 * 60 * 1000; // 封面：7 天
 
 /* ------------------------------------------------------------------ */
 /* 信封解码：base64url + 按 key 循环异或                               */
@@ -86,6 +96,46 @@ function bytesToText(bytes) {
 }
 
 /* ------------------------------------------------------------------ */
+/* 持久缓存（local）                                                   */
+/* ------------------------------------------------------------------ */
+
+function storeRawGet(k) {
+    try {
+        if (typeof local !== 'undefined' && local && local.get) {
+            const v = local.get('vv', k);
+            return typeof v === 'string' && v ? v : null;
+        }
+    } catch (e) { /* 忽略 */ }
+    return null;
+}
+
+function storeRawSet(k, v) {
+    try {
+        if (typeof local !== 'undefined' && local && local.set) local.set('vv', k, String(v));
+    } catch (e) { /* 忽略 */ }
+}
+
+function cacheGet(key, ttl) {
+    const raw = storeRawGet(key);
+    if (!raw) return null;
+    if (ttl <= 0) return raw;
+    try {
+        const o = JSON.parse(raw);
+        if (!o || typeof o !== 'object' || !o.t) return null;
+        if (Date.now() - Number(o.t) > ttl) return null;
+        return o.v;
+    } catch (e) {
+        return null;
+    }
+}
+
+function cacheSet(key, value) {
+    try {
+        storeRawSet(key, JSON.stringify({ t: Date.now(), v: value }));
+    } catch (e) { /* 忽略 */ }
+}
+
+/* ------------------------------------------------------------------ */
 /* 请求                                                               */
 /* ------------------------------------------------------------------ */
 
@@ -127,16 +177,99 @@ function json(v) {
 }
 
 /* ------------------------------------------------------------------ */
+/* 封面：AES-256-CBC 解密 → data:image                                */
+/* ------------------------------------------------------------------ */
+
+function shortHash(s) {
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i++) {
+        h ^= s.charCodeAt(i);
+        h = Math.imul ? Math.imul(h, 16777619) : (h * 16777619) >>> 0;
+    }
+    return (h >>> 0).toString(16);
+}
+
+function sniffMime(bytes) {
+    if (!bytes || bytes.length < 4) return '';
+    if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+    if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png';
+    if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) return 'image/gif';
+    if (bytes.length > 11 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return 'image/webp';
+    return '';
+}
+
+function coverUrl(thumb) {
+    if (!thumb) return '';
+    const cdn = defaultCdn();
+    const base = (cdn.pic || cdn.base).replace(/\/+$/, '');
+    const t = String(thumb).replace(/^\/+/, '');
+    // 线路地址已含 bucket 时不要重复拼接
+    const pathOnly = base.replace(/^https?:\/\/[^/]*/, '');
+    const firstSeg = pathOnly.split('/').filter(Boolean)[0] || '';
+    if ((cdn.bucket && firstSeg === cdn.bucket) || (cdn.bucket && t.indexOf(cdn.bucket + '/') === 0)) {
+        return base + '/' + t;
+    }
+    return base + '/' + (cdn.bucket ? cdn.bucket + '/' : '') + t;
+}
+
+function coverPic(thumb) {
+    if (!thumb) return '';
+    let url;
+    try {
+        url = coverUrl(thumb);
+    } catch (e) {
+        return '';
+    }
+    if (!url) return '';
+    const ck = 'pic_' + shortHash(url);
+    const hit = cacheGet(ck, PIC_TTL);
+    if (hit) return hit;
+    try {
+        // buffer:2 → content 是 base64，避免 QuickJS 里逐字节解码开销
+        const res = req(url, {
+            headers: { 'User-Agent': UA, Referer: HOST + '/' },
+            timeout: 12000,
+            buffer: 2,
+        });
+        if (!res || res.code !== 200 || !res.content) return '';
+        const raw = Buffer.from(String(res.content), 'base64');
+        if (raw.length <= 32) return '';
+        const ivHex = raw.subarray(0, 16).toString('hex');
+        const dataHex = raw.subarray(16).toString('hex');
+        const dec = nativeCrypto({
+            op: 'aes',
+            keyText: IMG_KEY,
+            ivHex: ivHex,
+            dataHex: dataHex,
+            encrypt: false,
+        });
+        if (!dec || !dec.data) return '';
+        const plain = Buffer.from(dec.data, 'base64');
+        const mime = sniffMime(plain);
+        if (!mime) return '';
+        const dataUrl = 'data:' + mime + ';base64,' + dec.data;
+        cacheSet(ck, dataUrl);
+        return dataUrl;
+    } catch (e) {
+        return '';
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* 数据映射                                                           */
 /* ------------------------------------------------------------------ */
 
 const HREF_CACHE = {};
 
-function toItem(row) {
+function toItem(row, withPic) {
     if (!row || !row.id) return null;
     if (row.href) HREF_CACHE[String(row.id)] = String(row.href);
 
     const item = { vod_id: String(row.id), vod_name: String(row.title || '').trim() };
+    if (withPic) {
+        const pic = coverPic(row.thumb);
+        if (pic) item.vod_pic = pic;
+    }
     const remarks = [];
     if (row.labelTitles) remarks.push(String(row.labelTitles));
     else if (row.classifyTitles) remarks.push(String(row.classifyTitles));
@@ -145,37 +278,40 @@ function toItem(row) {
     return item;
 }
 
-function toList(rows) {
+function toList(rows, withPic) {
     const out = [];
     for (let i = 0; i < (rows || []).length; i++) {
-        const it = toItem(rows[i]);
+        const it = toItem(rows[i], withPic);
         if (it && it.vod_name) out.push(it);
     }
     return out;
 }
 
 /* ------------------------------------------------------------------ */
-/* 首页分区                                                           */
+/* 首页分区（持久缓存）                                               */
 /* ------------------------------------------------------------------ */
 
-let SECTION_CACHE = null;
-
 function sections() {
-    if (SECTION_CACHE) return SECTION_CACHE;
+    const hit = cacheGet('home', HOME_TTL);
+    if (hit && hit.length) {
+        // 恢复 href 映射
+        for (let i = 0; i < hit.length; i++) toList(hit[i].rows, false);
+        return hit;
+    }
     const data = api('/api/v2/home/public/video/home');
     const list = (data && data.list) || [];
     const out = [];
     for (let i = 0; i < list.length; i++) {
         const s = list[i];
         if (!s || !s.title) continue;
-        toList(s.list || []); // 顺便把 href 收进缓存
+        toList(s.list || [], false); // 只收 href，不解密封面
         out.push({
             tid: String(s.type || 'cate') + ':' + String(s.id || 0) + ':' + String(i),
             name: String(s.title),
             rows: s.list || [],
         });
     }
-    SECTION_CACHE = out;
+    if (out.length) cacheSet('home', out);
     return out;
 }
 
@@ -186,13 +322,12 @@ function findSection(tid) {
 }
 
 /* ------------------------------------------------------------------ */
-/* CDN 线路                                                           */
+/* CDN 线路（持久缓存）                                               */
 /* ------------------------------------------------------------------ */
 
-let CDN_CACHE = null;
-
 function defaultCdn() {
-    if (CDN_CACHE) return CDN_CACHE;
+    const hit = cacheGet('cdn', CDN_TTL);
+    if (hit && hit.base) return hit;
     const data = api('/api/v2/home/public/cdn/index');
     const list = (data && data.list) || [];
     let pick = null;
@@ -206,11 +341,13 @@ function defaultCdn() {
         if (!pick) pick = c;
     }
     if (!pick) throw new Error('没有可用的视频线路');
-    CDN_CACHE = {
+    const cdn = {
         base: String(pick.videoUrl).replace(/\/+$/, ''),
+        pic: String(pick.picUrl || pick.videoUrl).replace(/\/+$/, ''),
         bucket: String(pick.bucket || '').replace(/^\/+|\/+$/g, ''),
     };
-    return CDN_CACHE;
+    cacheSet('cdn', cdn);
+    return cdn;
 }
 
 /* ------------------------------------------------------------------ */
@@ -228,12 +365,12 @@ async function home(filter) {
 
 async function homeVod() {
     const all = sections();
-    return json({ list: toList(all.length ? all[0].rows : []) });
+    return json({ list: toList(all.length ? all[0].rows : [], true) });
 }
 
 async function category(tid, pg, filter, extend) {
     const s = findSection(String(tid || ''));
-    const list = toList(s ? s.rows : []);
+    const list = toList(s ? s.rows : [], true);
     return json({ page: 1, pagecount: 1, limit: list.length, total: list.length, list: list });
 }
 
@@ -256,6 +393,8 @@ async function detail(id) {
         vod_play_from: 'Vv直链',
         vod_play_url: '正片$' + d.id + '~1',
     };
+    const pic = coverPic(d.thumb);
+    if (pic) item.vod_pic = pic;
     if (d.classifyTitles) item.vod_class = String(d.classifyTitles);
     if (d.labelTitles) item.vod_remarks = String(d.labelTitles);
     return json({ list: [item] });
@@ -266,7 +405,7 @@ async function search(wd, quick, pg) {
     if (!kw) return json({ list: [] });
     const page = Math.max(1, Number(pg) || 1);
     const data = api('/api/v2/home/public/video/search', { keyword: kw, type: 1, page: page });
-    const list = toList((data && data.list) || []);
+    const list = toList((data && data.list) || [], true);
     const total = Number(data && data.total) || 0;
     return json({
         page: page,
@@ -293,40 +432,26 @@ const TOKEN_KEY = 'token';
 let TOKEN_MEM = null;
 let CHANNEL = null;
 
-function storeGet(k) {
-    try {
-        if (typeof local !== 'undefined' && local && local.get) {
-            const v = local.get('vv', k);
-            return typeof v === 'string' ? v : null;
-        }
-    } catch (e) {
-        /* 忽略 */
-    }
-    return null;
-}
-
-function storeSet(k, v) {
-    try {
-        if (typeof local !== 'undefined' && local && local.set) local.set('vv', k, v);
-    } catch (e) {
-        /* 忽略 */
-    }
-}
-
 function channelCode() {
     if (CHANNEL) return CHANNEL;
+    const hit = cacheGet('channel', CHANNEL_TTL);
+    if (hit) {
+        CHANNEL = hit;
+        return hit;
+    }
     const conf = api('/api/v2/home/public/aed/site', { domain: 'o4wkawb.com' });
     CHANNEL = String((conf && conf.channelCode) || '');
     if (!CHANNEL) throw new Error('拿不到渠道编码');
+    cacheSet('channel', CHANNEL);
     return CHANNEL;
 }
 
 function guestToken() {
     if (TOKEN_MEM) return TOKEN_MEM;
-    const cached = storeGet(TOKEN_KEY);
-    if (cached && cached.length > 20) {
-        TOKEN_MEM = cached;
-        return cached;
+    const hit = cacheGet(TOKEN_KEY, TOKEN_TTL);
+    if (hit && String(hit).length > 20) {
+        TOKEN_MEM = hit;
+        return hit;
     }
     const fp =
         'fp-' + Math.random().toString(16).slice(2, 10) + '-' + Date.now().toString(16);
@@ -356,11 +481,14 @@ function guestToken() {
     const tok = data && (data.accessToken || data.token);
     if (!tok) throw new Error('游客登录没返回 token');
     TOKEN_MEM = tok;
-    storeSet(TOKEN_KEY, tok);
+    cacheSet(TOKEN_KEY, tok);
     return tok;
 }
 
 function signedPlayUrl(vodId) {
+    const ck = 'play_' + vodId;
+    const hit = cacheGet(ck, PLAY_TTL);
+    if (hit) return hit;
     const tok = guestToken();
     const url = buildUrl('/api/v2/home/user/video/play/url', { id: vodId });
     const res = req(url, {
@@ -385,7 +513,9 @@ function signedPlayUrl(vodId) {
         : j && j.data;
     const m = obj && (obj.masterUrl || obj.p720Url || obj.p480Url);
     if (!m) throw new Error('play/url 没返回地址');
-    return String(m).charAt(0) === '/' ? HOST + m : String(m);
+    const full = String(m).charAt(0) === '/' ? HOST + m : String(m);
+    cacheSet(ck, full);
+    return full;
 }
 
 async function play(flag, id, flags) {
@@ -415,7 +545,7 @@ async function play(flag, id, flags) {
     if (!href) {
         try {
             const rel = api('/api/v2/home/public/video/related', { id: vodId });
-            toList((rel && rel.list) || []);
+            toList((rel && rel.list) || [], false);
         } catch (e) {
             /* 忽略 */
         }

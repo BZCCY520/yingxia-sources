@@ -50,6 +50,12 @@ Vue SPA，接口响应是 `data = base64url(明文 XOR key)` 信封，插件自�
 拿 token 后 `play/url` 返回签名清单，清单里的 key URI 给出 16 字节 AES-128 密钥。
 插件在 `play()` 里自动完成这一步，token 缓存进 `local`。
 
+**封面已适配**：上游封面 `*.jpg.enc` 是 AES-256-CBC 密文，插件下载后本地解成
+`data:image/jpeg;base64` 直接显示，Node / iPhone / Apple TV 全设备实测 10/10 出图。
+
+**持久缓存提速**：home / cdn / channel / token / play / 封面全部写 `local`，带 TTL。
+固定订阅连续两次 `homeVod`：冷 4.5 s / 12 请求 → 热 0.45 s / 0 请求；
+`play` 首次 3 请求 → 二次 0 请求。首次打开后浏览和点播都走缓存。
 **唯一变量**：清单里的分片是签名地址 `https://<cdn>/<时间戳>/<签名>/<bucket>/<路径>`。
 从我这边的代理出口请求被判 `403 AccessDenied`；去掉前两段变成
 `https://<cdn>/<bucket>/<路径>` 就能取（200/206），再用清单给的密钥解密即明文 TS。

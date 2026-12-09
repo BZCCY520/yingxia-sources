@@ -90,15 +90,36 @@ PoW 是 `fnv1a32(seed + "|" + i)` 前 `difficulty` 位为 0，POST 回去换 `vv
 | 能力 | 做法 |
 | :--- | :--- |
 | `home` | 19 个分区（`type:id:序号` 作 `type_id`） |
-| `homeVod` | 第一个分区（热门推荐） |
-| `category` | 返回该分区的 10 条（上游 `video/list` 对匿名恒空，没有真翻页） |
-| `detail` | `long/detail`，正文去掉 `.enc` 加密图 |
-| `search` | `video/search`，6000+ 结果，按 `page` 翻 |
+| `homeVod` | 第一个分区（热门推荐），带解密封面 |
+| `category` | 该分区的 10 条（上游 `video/list` 对匿名恒空，没有真翻页），带解密封面 |
+| `detail` | `long/detail`，正文去掉 `.enc` 加密图，带解密封面 |
+| `search` | `video/search`，6000+ 结果，按 `page` 翻，带解密封面 |
 | `play` | 游客登录 → `play/url` → 返回签名 masterUrl；失败则回退到未签名 `{videoUrl}/{bucket}{href}` |
 
-token 存在 `local('vv','token')`，登录一次复用；`fingerPrint` 用随机串。
-不返回 `vod_pic`（`*.jpg.enc` 是密文）。
+### 封面解密
 
+上游 `thumb` 是 `*.jpg.enc`：AES-256-CBC，32 字节固定密钥写在前端 `chunk-BSlJWDa5.js`，
+密文前 16 字节是 IV。插件用 `req(url,{buffer:2})` 取 base64，调映匣 `nativeCrypto({op:'aes'})`
+解成明文，返回 `data:image/jpeg;base64,...`。Node 与 QuickJS（iPhone/iPad/Apple TV）均实测 10/10 成功。
+封面 URL 要带 CDN bucket：`{picUrl}/{bucket}{thumb}`（不带 bucket 返回 403）。
+
+### 持久缓存（提速）
+
+`local('vv', key)` 写带时间戳的 `{t,v}`，各缓存 TTL：
+
+| key | TTL | 说明 |
+| :--- | :--- | :--- |
+| `home` | 15 分钟 | 19 个分区（约 160 KB），冷加载拉一次 |
+| `cdn` | 6 小时 | 线路与 bucket |
+| `channel` | 12 小时 | 渠道编码，省掉每次 play 的 `aed/site` |
+| `token` | 25 分钟 | 游客 token，省掉重复登录 |
+| `play_<id>` | 4 分钟 | 签名地址，短时间重复点播直接用 |
+| `pic_<hash>` | 7 天 | 解密后的 data:image，避免重复下载解密 |
+
+实测固定订阅地址连续两次 `homeVod`：冷 4.5 s / 12 请求 → 热 0.45 s / 0 请求（10 张封面全命中）。
+`play` 首次 3 请求 5.9 s → 二次 0 请求 0.44 s。
+
+`fingerPrint` 用随机串。
 ---
 
 ## 六、下载器
