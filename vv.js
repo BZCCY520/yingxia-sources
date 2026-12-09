@@ -277,15 +277,138 @@ async function search(wd, quick, pg) {
     });
 }
 
+/* ------------------------------------------------------------------ */
+/* 游客登录（匿名）→ 签名播放地址                                      */
+/*                                                                     */
+/* POST /api-user/v2/login/fingerprint {channel, fingerPrint}           */
+/*   → {accessToken, refreshToken, accessTokenExpireAt}                 */
+/* GET  /api/v2/home/user/video/play/url?id=  (Bearer)                  */
+/*   → {masterUrl, p480Url, p720Url}  相对路径，签名清单                 */
+/*                                                                     */
+/* 注意：v3 的同名接口被 WAF 挡住（403 浏览器验证失败），v2 可用；         */
+/* fingerPrint 服务端只当作游客标识，任意稳定字符串都收。                  */
+/* ------------------------------------------------------------------ */
+
+const TOKEN_KEY = 'token';
+let TOKEN_MEM = null;
+let CHANNEL = null;
+
+function storeGet(k) {
+    try {
+        if (typeof local !== 'undefined' && local && local.get) {
+            const v = local.get('vv', k);
+            return typeof v === 'string' ? v : null;
+        }
+    } catch (e) {
+        /* 忽略 */
+    }
+    return null;
+}
+
+function storeSet(k, v) {
+    try {
+        if (typeof local !== 'undefined' && local && local.set) local.set('vv', k, v);
+    } catch (e) {
+        /* 忽略 */
+    }
+}
+
+function channelCode() {
+    if (CHANNEL) return CHANNEL;
+    const conf = api('/api/v2/home/public/aed/site', { domain: 'o4wkawb.com' });
+    CHANNEL = String((conf && conf.channelCode) || '');
+    if (!CHANNEL) throw new Error('拿不到渠道编码');
+    return CHANNEL;
+}
+
+function guestToken() {
+    if (TOKEN_MEM) return TOKEN_MEM;
+    const cached = storeGet(TOKEN_KEY);
+    if (cached && cached.length > 20) {
+        TOKEN_MEM = cached;
+        return cached;
+    }
+    const fp =
+        'fp-' + Math.random().toString(16).slice(2, 10) + '-' + Date.now().toString(16);
+    const url = HOST + '/api-user/v2/login/fingerprint';
+    const res = req(url, {
+        method: 'POST',
+        headers: {
+            'User-Agent': UA,
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+            Origin: HOST,
+            Referer: HOST + '/video',
+        },
+        body: json({ channel: channelCode(), fingerPrint: fp }),
+        timeout: 20000,
+    });
+    if (!res || res.code >= 400) throw new Error('游客登录失败 HTTP ' + (res ? res.code : '?'));
+    let j;
+    try {
+        j = JSON.parse(res.content || '{}');
+    } catch (e) {
+        throw new Error('游客登录响应异常');
+    }
+    const data = j && typeof j.data === 'string' && j.key
+        ? JSON.parse(bytesToText(xorBytes(b64urlBytes(j.data), j.key)))
+        : j && j.data;
+    const tok = data && (data.accessToken || data.token);
+    if (!tok) throw new Error('游客登录没返回 token');
+    TOKEN_MEM = tok;
+    storeSet(TOKEN_KEY, tok);
+    return tok;
+}
+
+function signedPlayUrl(vodId) {
+    const tok = guestToken();
+    const url = buildUrl('/api/v2/home/user/video/play/url', { id: vodId });
+    const res = req(url, {
+        headers: {
+            'User-Agent': UA,
+            Accept: 'application/json',
+            Origin: HOST,
+            Referer: HOST + '/video',
+            Authorization: 'Bearer ' + tok,
+        },
+        timeout: 20000,
+    });
+    if (!res || res.code >= 400) throw new Error('play/url HTTP ' + (res ? res.code : '?'));
+    let j;
+    try {
+        j = JSON.parse(res.content || '{}');
+    } catch (e) {
+        throw new Error('play/url 响应异常');
+    }
+    const obj = j && typeof j.data === 'string' && j.key
+        ? JSON.parse(bytesToText(xorBytes(b64urlBytes(j.data), j.key)))
+        : j && j.data;
+    const m = obj && (obj.masterUrl || obj.p720Url || obj.p480Url);
+    if (!m) throw new Error('play/url 没返回地址');
+    return String(m).charAt(0) === '/' ? HOST + m : String(m);
+}
+
 async function play(flag, id, flags) {
     const vodId = String(id).split('~')[0];
+
+    // 首选：游客登录 → 签名清单（清单里带真实 key URI）
+    try {
+        const url = signedPlayUrl(vodId);
+        return json({
+            parse: 0,
+            url: url,
+            header: { 'User-Agent': UA, Referer: HOST + '/' },
+        });
+    } catch (e) {
+        /* 落回未签名直链 */
+    }
 
     let href = HREF_CACHE[vodId];
     if (!href) {
         try {
             sections();
         } catch (e) {
-            /* 忽略，继续兜底 */
+            /* 忽略 */
         }
         href = HREF_CACHE[vodId];
     }
@@ -302,11 +425,9 @@ async function play(flag, id, flags) {
 
     const cdn = defaultCdn();
     const tail = String(href).replace(/^\/+/, '');
-    const url = cdn.base + '/' + (cdn.bucket ? cdn.bucket + '/' : '') + tail;
-
     return json({
         parse: 0,
-        url: url,
+        url: cdn.base + '/' + (cdn.bucket ? cdn.bucket + '/' : '') + tail,
         header: { 'User-Agent': UA, Referer: HOST + '/' },
     });
 }

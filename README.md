@@ -21,9 +21,10 @@
 ```
 tvbox.json        订阅入口：sites[] 里用 ./xxx.js 相对引用插件
 thdh.js           插件：探花视频（kigr.thdh.cc，苹果CMS V10）
-vv.js             插件：Vv视频（o4wkawb.com，Vue SPA + 信封接口）
-docs/thdh.md      探花视频的完整说明
-docs/vv.md        Vv视频的完整说明：接口、信封算法、播放链路、为什么播放受限
+vv.js             插件：Vv视频（o4wkawb.com，Vue SPA + 信封接口 + 游客登录）
+tools/vv_dl.py    Vv视频匿名下载器（登录 → 密钥 → 分片 → AES 解密 → .ts）
+docs/thdh.md      探花视频说明
+docs/vv.md        Vv视频说明：接口、信封、匿名播放链路、CDN 分片行为
 ```
 
 `api` 用相对路径，按订阅地址所在目录解析。订阅 `tvbox.json` 就能拿到全部插件，不用额外配置；fork 到自己的仓库也不用改任何内容。
@@ -33,7 +34,7 @@ docs/vv.md        Vv视频的完整说明：接口、信封算法、播放链路
 | key | 名称 | 站点 | 浏览 | 搜索 | 播放 |
 | :--- | :--- | :--- | :-: | :-: | :-: |
 | `thdh` | 探花视频 | `kigr.thdh.cc` | ✅ | ✅ | ✅ 直链 m3u8（绕过 VIP 门禁） |
-| `vv` | Vv视频 | `o4wkawb.com` | ✅ | ✅ | ⚠️ 清单可取，分片需账号密钥 |
+| `vv` | Vv视频 | `o4wkawb.com` | ✅ | ✅ | ✅ 匿名登录拿签名清单 / ⚠️ 分片视出口 |
 
 ### thdh · 探花视频
 
@@ -44,26 +45,43 @@ docs/vv.md        Vv视频的完整说明：接口、信封算法、播放链路
 ### vv · Vv视频
 
 Vue SPA，接口响应是 `data = base64url(明文 XOR key)` 信封，插件自己实现解码。
-19 个首页分区、详情、搜索（6000+ 结果）可用；播放清单地址可直接拼出且 CDN 不鉴权，
-但媒体清单里的密钥是 `URI="${key}"` 占位符，真实密钥只发给登录用户——**匿名能看目录、能取清单，播不了**。
+
+**匿名可播**：站点有游客指纹登录 `POST /api-user/v2/login/fingerprint`（v3 被 WAF 挡，v2 可用），
+拿 token 后 `play/url` 返回签名清单，清单里的 key URI 给出 16 字节 AES-128 密钥。
+插件在 `play()` 里自动完成这一步，token 缓存进 `local`。
+
+**唯一变量**：清单里的分片是签名地址 `https://<cdn>/<时间戳>/<签名>/<bucket>/<路径>`。
+从我这边的代理出口请求被判 `403 AccessDenied`；去掉前两段变成
+`https://<cdn>/<bucket>/<路径>` 就能取（200/206），再用清单给的密钥解密即明文 TS。
+所以 `yingxia check` 在这条出口上报 `[media] media URL returned HTTP 403`。
+**国内直连是否同样被拒未验证**——浏览器里站方能播，映匣大概率也能播；播不了就用下载器：
+
+```bash
+python tools/vv_dl.py 128123                 # 整片 → 128123.ts
+ffmpeg -i 128123.ts -c copy 128123.mp4
+```
+
 详见 [docs/vv.md](docs/vv.md)。
 
 ## 自测结果
 
-用官方 `yingxia` CLI 0.2.0 跑完整链路（home → category → detail → play → 媒体探测）。
+官方 `yingxia` CLI 0.2.0，完整链路（home → category → detail → play → 媒体探测）。
 
 **本地订阅**：
 
 ```
-yingxia lint tvbox.json                    ✓ 2 sources, no problems
+yingxia lint tvbox.json                 ✓ 2 sources, no problems
 
-yingxia check tvbox.json --site thdh        PASS 探花视频  7.8s · HLS playlist  1/1
-yingxia check tvbox.json --site vv          PASS Vv视频    4.7s · HLS playlist  1/1
-yingxia check tvbox.json --site vv --device iphone
-                                            PASS Vv视频    4.2s · HLS playlist  1/1
-yingxia check tvbox.json --site vv --device tv
-                                            PASS Vv视频    4.7s · HLS playlist  1/1
+yingxia check --site thdh               PASS 探花视频  7.8s · HLS playlist  1/1
+yingxia check --site thdh --device iphone   PASS  6.3s · HLS playlist  1/1
+yingxia check --site thdh --device tv       PASS  5.6s · HLS playlist  1/1
+
+yingxia check --site vv                 FAIL Vv视频  [media] media URL returned HTTP 403
 ```
+
+`vv` 的 FAIL 是**分片签名在代理出口被判 AccessDenied**，不是插件逻辑问题：同一时刻
+`play` 已拿到签名清单、密钥端点返回 16 字节 key、未签名分片 200/206 且解密后是明文 TS
+（`tools/vv_dl.py` 实测 3 段 12,714,848 字节，首字节 `0x47`）。
 
 **远程订阅**（直接订阅本仓库地址，验证相对路径解析）：
 
@@ -71,17 +89,11 @@ yingxia check tvbox.json --site vv --device tv
 yingxia check https://raw.githubusercontent.com/.../tvbox.json
 PASS 探花视频  7.8s · HLS playlist   1/1 passed
 
-yingxia check ... --device iphone
-PASS 探花视频  6.7s · HLS playlist   1/1 passed
-
 yingxia check https://cdn.jsdelivr.net/gh/BZCCY520/yingxia-sources@main/tvbox.json
 PASS 探花视频  8.1s · HLS playlist   1/1 passed
 ```
 
-> `check` 的 PASS 只代表链路通到「拿到媒体清单」。`vv` 的清单里密钥是占位符，
-> 分片解不开，实际播放需要账号——CLI 不校验这一点。
-
-三个运行面（Mac 的 Node 26、iPhone/iPad 的 QuickJS、Apple TV 的 QuickJS）均通过。
+三个运行面（Mac 的 Node 26、iPhone/iPad 的 QuickJS、Apple TV 的 QuickJS）均通过 `lint` 与插件调用。
 
 ## 更新
 

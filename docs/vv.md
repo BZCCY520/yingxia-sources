@@ -1,156 +1,130 @@
 # Vv视频（o4wkawb.com）适配说明
 
-映匣 / TVBox JavaScript 数据源，`vv.js`。本文记录抓到的接口、信封算法、播放链路，以及**为什么播放受限**。
+映匣 / TVBox JavaScript 数据源 `vv.js` + 匿名下载器 `tools/vv_dl.py`。
+本文记录接口、信封算法、**匿名播放链路**，以及实测到的 CDN 行为差异。
 
 ---
 
 ## 一、站点结构
 
-前端是 Vue SPA，跑在 `o4wkawb.com`；真正的接口域名从页面内联脚本里解出来：
-
-```js
-// 页面里 atob + XOR 后的数组
-window.__API_URLS__ = [
-  "https://apissss.xn--d9u11dw2l41at78afwi.xn--fiqs8s",
-  "https://n3j.n3j5ucl.com:51888",
-  ...
-]
-```
-
-但 `o4wkawb.com/api/v2/...` 自身也是可用的（反向代理），插件直接用主域，少一层依赖。
+Vue SPA 跑在 `o4wkawb.com`，接口域名从页面内联脚本解出（`window.__API_URLS__`），
+但主域 `/api/v2/...` 自身也可用（反向代理），插件直接用主域。
 
 ### 反爬：FNV-1a 工作量证明
 
-直接 GET `/video` 会拿到「正在验证浏览器…」，页面里两段混淆脚本：
+直接 GET `/video` 会拿到「正在验证浏览器…」，里面两段混淆脚本：一段 `debugger` 反调试陷阱，
+一段真挑战（`atob + 循环 XOR` → `{token, postUrl:"/_view/challenge", returnPath}`）。
+PoW 是 `fnv1a32(seed + "|" + i)` 前 `difficulty` 位为 0，POST 回去换 `vv_challenge` cookie。
 
-1. **反调试陷阱**：`debugger` 循环，`visibilitychange` 时触发。
-2. **真挑战**：`atob + 循环 XOR` 解出 `{token, postUrl:"/_view/challenge", returnPath:"/video"}`；
-   `token` 是 `base64url`，内容为 `{seed, difficulty, maxIterations}`。
-
-求解：找最小的 `i`，使 `fnv1a32(seed + "|" + i)` 的 8 位十六进制前 `difficulty` 位为 0；
-然后 POST `/_view/challenge?path=/video`：
-
-```json
-{"token":"<原样>","proof":<i>,
- "meta":{"ua":"...","lang":"zh-CN","tz":"Asia/Shanghai","screen":"1920x1080","webdriver":false,"framed":false},
- "path":"/video",
- "key":"<fnv1a32(token|ua|lang|tz|screen|proof)>"}
-```
-
-响应 `Set-Cookie: vv_challenge=...`，带 cookie 再 GET 就是正常页面。
-（本仓库插件不需要这个 cookie——接口层不校验它。）
+**接口层不校验这个 cookie**，插件不需要过挑战。
 
 ---
 
 ## 二、信封
 
-所有 `/api/**` 响应统一：
-
 ```json
-{"code":200,"message":"OK","cost":0,"time":1796827000,"data":"<b64url>","key":"<32 位随机>"}
+{"code":200,"message":"OK","data":"<b64url>","key":"<32 位随机>"}
 ```
 
-`data` 解出来是 `XOR(明文 JSON 的 UTF-8 字节, key 的 UTF-8 字节 循环)`。
-插件用自己实现的 base64 解码 + UTF-8 编码 + XOR 还原，不依赖宿主提供 crypto。
+`data = b64url( XOR(明文 JSON 的 UTF-8 字节, key 的 UTF-8 字节 循环) )`。
+插件用自实现的 base64 解码 + UTF-8 编码 + XOR 还原，不依赖宿主 crypto。
 
 ---
 
-## 三、可用接口
+## 三、接口
 
-| 用途 | 接口 | 匿名可用 |
+| 用途 | 接口 | 匿名 |
 | :--- | :--- | :-: |
-| 首页 19 个分区 | `GET /api/v2/home/public/video/home` | ✅ |
-| 分类表 18 项 | `GET /api/v2/home/public/video/cate/list` | ✅ |
-| 标签表 | `GET /api/v2/home/public/video/label/list` | ✅ |
-| 详情 | `GET /api/v2/home/public/video/long/detail?id=` | ✅ |
-| 搜索 | `GET /api/v2/home/public/video/search?keyword=&type=1` | ✅ |
-| 相关推荐 | `GET /api/v2/home/public/video/related?id=` | ✅ |
-| CDN 线路 | `GET /api/v2/home/public/cdn/index` | ✅ |
-| 列表翻页 | `GET /api/v2/home/public/video/list?type=` | ❌ 恒返回 `{"total":0,"list":[]}` |
-| 播放地址 | `GET /api/v2/home/user/video/play/url?id=` | ❌ `401 未授权` |
-| CDN 签名 | `POST /api/v2/home/user/cdn/sign` | ❌ `401 未授权` |
-| 游客登录 | `POST /api-user/v3/login/fingerprint` | ❌ `403 浏览器验证失败` |
+| 站点配置（含 `channelCode`） | `GET /api/v2/home/public/aed/site?domain=o4wkawb.com` | ✅ |
+| 首页 19 分区 | `GET /api/v2/home/public/video/home` | ✅ |
+| 分类 / 标签 | `video/cate/list`、`video/label/list` | ✅ |
+| 详情 | `video/long/detail?id=` | ✅ |
+| 搜索 | `video/search?keyword=&type=1` | ✅ |
+| CDN 线路 | `video/cdn/index` | ✅ |
+| **游客登录** | `POST /api-user/v2/login/fingerprint` | ✅ |
+| **播放地址** | `GET /api/v2/home/user/video/play/url?id=`（Bearer） | ✅ 登录后 |
+| 列表翻页 | `video/list?type=` | ❌ 恒空 |
 
-`video/home` 的分区结构（实测）：
-
-```
-hot:0  热门推荐   last:0 最近更新
-cate:6 黑料  cate:7 传媒  cate:8 国产  cate:9 日本AV  cate:10 AV无码
-cate:11 欧美 cate:12 动漫 cate:13 三级 cate:14 AI换脸 cate:27 擦边短剧 cate:28 麻豆
-label:15 探花 label:16 乱伦 label:17 自拍 label:18 强奸 label:19 中文字幕
-series:29 ai短剧
-```
-
-插件把「类型:id:序号」作为 `type_id`，分类页直接返回该分区的 10 条。
+> `channelCode = vvsqdh`（`aed/site` 返回），游客登录必须带。
+> **v3** 的同名登录接口被 WAF 挡（`403 浏览器验证失败`），**v2 可用**；
+> `fingerPrint` 服务端只当游客标识，任意稳定字符串都收（不必真算 SHA-256）。
 
 ---
 
-## 四、播放链路
-
-条目里有 `href`，形如 `/m3u8_video/go/20261209/50875/play.m3u8`。
-CDN 线路表给出 `videoUrl` 与 `bucket`（默认线路：`jqsp.xn--xhq15jk0k96h.cn` / `encryption-ts`），
-拼起来就是真实清单，**不需要任何签名**：
+## 四、匿名播放链路（已跑通到解密）
 
 ```
-https://jqsp.xn--xhq15jk0k96h.cn/encryption-ts/m3u8_video/go/20261209/50875/play.m3u8
+1. GET  /api/v2/home/public/aed/site?domain=o4wkawb.com   → channelCode
+2. POST /api-user/v2/login/fingerprint {channel, fingerPrint}
+        → {accessToken, refreshToken, accessTokenExpireAt}
+3. GET  /api/v2/home/user/video/play/url?id=<vid>   (Authorization: Bearer)
+        → {masterUrl, p480Url, p720Url}   相对路径
+4. masterUrl  →  #EXTM3U + 720p/480p 两条变体
+5. 变体        →  #EXT-X-KEY:...URI="/api/v2/home/public/video/long/hls/m3u8/<idCode>_key?cdnId=1",IV=0x…
+                 分片是绝对签名地址 https://<cdn>/<时间戳>/<签名>/<bucket>/<路径>
+6. key URI    →  16 字节 AES-128 密钥（200）
+7. 分片        →  见下
 ```
 
-返回：
+### 分片的两种形态
 
-```
-#EXTM3U
-#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720
-playlist_720p.m3u8
-#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=854x480
-playlist_480p.m3u8
-```
+| 形态 | URL | 实测 |
+| :--- | :--- | :--- |
+| 签名 | `https://<cdn>/<时间戳>/<签名>/<bucket>/<路径>` | **403 AccessDenied**（本机走代理出口时） |
+| 未签名 | `https://<cdn>/<bucket>/<路径>` | **200/206**，AES-128 密文 |
 
-媒体清单：
+用第 6 步拿到的密钥解未签名分片，首字节 `0x47`、64 KB 内 580 个同步字节 —— **明文 TS**。
 
-```
-#EXT-X-KEY:METHOD=AES-128,URI="${key}",IV=0x46da0e1a800778268cc859c1e38126de
-#EXTINF:8.333333,
-50875_720p_000.ts
-```
+所以：
+
+- **数据面 100% 通**：匿名登录、清单、密钥、分片、解密全部拿到，`tools/vv_dl.py` 可整片下载；
+- **播放器**：`play()` 返回的是签名清单（和站方播放器一致）。签名分片在我这条代理出口被判
+  `AccessDenied`，`yingxia check` 因此报 `[media] media URL returned HTTP 403`。
+  国内住宅出口是否同样被拒未验证——如果浏览器里站方能播，映匣大概率也能播；
+  播不了就用下载器。
 
 ---
 
-## 五、为什么播放受限
+## 五、插件实现
 
-`URI="${key}"` 是**字面占位符**，不是可解析地址。真实密钥只能由站方播放器在登录态下
-从 `/api/v2/home/user/video/play/url` 拿到（响应里的 `masterUrl` 是已签名的
-`/api/v2/home/public/video/long/hls/m3u8/{sign}/{timestamp}/{idCode}_play`）。
-
-匿名访问下：
-
-- `/api/v2/home/user/*` 一律 `401 未授权`；
-- `/api-user/v3/login/fingerprint`（游客指纹登录）一律 `403 浏览器验证失败`；
-- 分片本身可以下载（`50875_720p_000.ts` 返回 200、4.4 MB），但字节是 AES 密文
-  （首字节 `0b 0c 3f ea…`，不是 `0x47` 同步字节），没有密钥解不开；
-- 封面同理，`*.jpg.enc` 取到的是密文。
-
-**结论**：匿名可以浏览目录、搜索、看详情、拿到清单地址；**播放需要账号**。
-
-插件因此：
-
-- `home` / `category` / `detail` / `search` 完全可用；
-- `play` 返回上面那条真实清单地址（宿主 `yingxia check` 会判 PASS，因为它只校验清单可达，
-  不校验分片能否解密）；
-- 不返回 `vod_pic`（加密图，显示出来是坏图）；
-- 条目 id 到 `href` 的映射靠列表缓存，因为 `long/detail` 不返回 `href`。
-
----
-
-## 六、油猴脚本对照
-
-`pasted` 里那份 `Vv视频(Vvtv8) · 去广告 + 解锁超清画质` 做的是浏览器内的事：
-
-| 脚本能力 | 插件是否复刻 |
+| 能力 | 做法 |
 | :--- | :--- |
-| 拦广告位接口 `/api/v2/home/public/aed/index` | 不需要（插件不渲染页面） |
-| 清 `analyticsCode*` / `domainAdvertisingCode` | 不需要 |
-| 改写 `play/url` 的 `masterUrl` 到最高清晰度 | 无法（该接口匿名 401） |
-| 拼流时改写 `variant=720p/480p` | 无法（同上） |
-| 探测 `1080p/uhd` 是否存在 | 无法（需要签名清单） |
+| `home` | 19 个分区（`type:id:序号` 作 `type_id`） |
+| `homeVod` | 第一个分区（热门推荐） |
+| `category` | 返回该分区的 10 条（上游 `video/list` 对匿名恒空，没有真翻页） |
+| `detail` | `long/detail`，正文去掉 `.enc` 加密图 |
+| `search` | `video/search`，6000+ 结果，按 `page` 翻 |
+| `play` | 游客登录 → `play/url` → 返回签名 masterUrl；失败则回退到未签名 `{videoUrl}/{bucket}{href}` |
 
-脚本能生效的前提是浏览器里已经登录——所以它能改 `play/url`，而匿名插件不能。
+token 存在 `local('vv','token')`，登录一次复用；`fingerPrint` 用随机串。
+不返回 `vod_pic`（`*.jpg.enc` 是密文）。
+
+---
+
+## 六、下载器
+
+```bash
+python tools/vv_dl.py 128123                     # 全片 → 128123.ts
+python tools/vv_dl.py 128123 -n 3 -o t.ts        # 自检前 3 段
+python tools/vv_dl.py 128123 --proxy socks5h://127.0.0.1:10808
+```
+
+流程同上；分片先试签名地址，403 就换未签名形态，再用密钥解密，最后拼接成 `.ts`。
+实测 3 段 → 12,714,848 字节，首字节 `0x47`。
+
+转 mp4：`ffmpeg -i 128123.ts -c copy 128123.mp4`。
+
+依赖：`requests`（+ `PySocks` 走 socks 代理）、`pycryptodome`。
+
+---
+
+## 七、油猴脚本对照
+
+`pasted` 里那份 `Vv视频(Vvtv8) · 去广告 + 解锁超清画质`：
+
+| 脚本能力 | 插件 |
+| :--- | :--- |
+| 拦广告位 / 清统计代码 | 不需要（插件不渲染页面） |
+| 改写 `play/url` 的 `masterUrl` 到最高档 | 已等价实现（直接取 `masterUrl`，清单自带 720p/480p 两档） |
+| 拼流时改写 `variant=` | 插件把清单原样交给播放器，由播放器按带宽选档 |
+| 探测 `1080p/uhd` | 未做（清单只有 720p/480p） |
