@@ -56,16 +56,17 @@ Vue SPA，接口响应是 `data = base64url(明文 XOR key)` 信封，插件自�
 **持久缓存提速**：home / cdn / channel / token / play / 封面全部写 `local`，带 TTL。
 固定订阅连续两次 `homeVod`：冷 4.5 s / 12 请求 → 热 0.45 s / 0 请求；
 `play` 首次 3 请求 → 二次 0 请求。首次打开后浏览和点播都走缓存。
-**唯一变量**：清单里的分片是签名地址 `https://<cdn>/<时间戳>/<签名>/<bucket>/<路径>`。
-从我这边的代理出口请求被判 `403 AccessDenied`；去掉前两段变成
-`https://<cdn>/<bucket>/<路径>` 就能取（200/206），再用清单给的密钥解密即明文 TS。
-所以 `yingxia check` 在这条出口上报 `[media] media URL returned HTTP 403`。
-**国内直连是否同样被拒未验证**——浏览器里站方能播，映匣大概率也能播；播不了就用下载器：
+**播放几 KB/s 的根因**：播放器用的签名分片在受限出口被判 `403`（只有 0.5 KB 错误页，表现为几 KB/s）；
+同一分片换成未签名地址是 206、约 1.5 MB/s。映匣不接受重写后的 m3u8（data URI 被拒、不替换 key），
+所以 App 内无法改写；浏览器能播说明你的出口能拿到签名分片。要稳定高速就用并发下载器：
 
 ```bash
-python tools/vv_dl.py 128123                 # 整片 → 128123.ts
+python tools/vv_dl.py 128123                 # 全片，16 线程并发 → 128123.ts（实测 ~4 MB/s）
+python tools/vv_dl.py 128123 -j 32 -o out.ts # 32 线程
 ffmpeg -i 128123.ts -c copy 128123.mp4
 ```
+
+实测 16 段 65.6 MB / 16 s，首字节 `0x47`。依赖 `requests` +（`cryptography` 或 `pycryptodome`）。
 
 详见 [docs/vv.md](docs/vv.md)。
 

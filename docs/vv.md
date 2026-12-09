@@ -122,21 +122,39 @@ PoW 是 `fnv1a32(seed + "|" + i)` 前 `difficulty` 位为 0，POST 回去换 `vv
 `fingerPrint` 用随机串。
 ---
 
-## 六、下载器
+## 六、下载器（并发高速）
 
 ```bash
-python tools/vv_dl.py 128123                     # 全片 → 128123.ts
-python tools/vv_dl.py 128123 -n 3 -o t.ts        # 自检前 3 段
+python tools/vv_dl.py 128123                     # 全片，默认 16 线程并发 → 128123.ts
+python tools/vv_dl.py 128123 -j 32 -o out.ts     # 32 线程
+python tools/vv_dl.py 128123 -n 3                # 自检前 3 段
 python tools/vv_dl.py 128123 --proxy socks5h://127.0.0.1:10808
+python tools/vv_dl.py 128123 --signed            # 强制先试签名地址（仅你的网络能给签名分片 200 时）
 ```
 
-流程同上；分片先试签名地址，403 就换未签名形态，再用密钥解密，最后拼接成 `.ts`。
-实测 3 段 → 12,714,848 字节，首字节 `0x47`。
+默认**直接用未签名分片**（跳过必然 403 的签名地址，省掉每段一次 403 往返），
+16 线程并发拉取再用 key 解密拼接。实测 16 段 65.6 MB / 16 s（约 4 MB/s），首字节 `0x47`。
+依赖：`requests` +（`cryptography` 或 `pycryptodome` 有其一即可）；走 socks 另需 `PySocks`。
 
 转 mp4：`ffmpeg -i 128123.ts -c copy 128123.mp4`。
 
-依赖：`requests`（+ `PySocks` 走 socks 代理）、`pycryptodome`。
+---
 
+## 播放速度的根因（映匣内）
+
+实测同一分片两种形态：
+
+| 形态 | URL | 状态 | 速度 |
+| :--- | :--- | :--- | :--- |
+| 签名（播放器默认用） | `https://<cdn>/<时间戳>/<签名>/<bucket>/<路径>` | 403（0.5 KB 错误页） | ~0.7 KB/s ← “几 KB/s” |
+| 未签名 | `https://<cdn>/<bucket>/<路径>` | 206 | ~1.5 MB/s |
+
+签名地址绑定生成时的 CDN 出口，换 header/UA/Cookie 全部无效；映匣的 HLSProxy 只重试
+502/503/504、只做 host 替换，不删路径段、不替换 key，且播放地址只接受 http(s)（data URI 被拒）。
+因此**映匣内无法把签名分片改写成未签名**——这是 App 播放器的能力边界，不是插件缓存能解决的。
+
+结论：列表/封面/启动已靠缓存提速；**视频数据面的速度取决于你的出口能否拿到签名分片**。
+浏览器里能播说明你的网络能拿到签名分片；若映匣内只有几 KB/s，用上面的并发下载器最快。
 ---
 
 ## 七、油猴脚本对照
